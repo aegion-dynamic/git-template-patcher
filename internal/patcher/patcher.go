@@ -225,6 +225,24 @@ func Run(ctx context.Context, opts RunOptions) error {
 		return nil
 	}
 
+	// Find default branch tip early so the generated patch is based on the
+	// same tree state we're going to apply it to (no need for `--3way`).
+	defaultBranch, err := FindDefaultBranchTip(ctx, runner, activeAbs)
+	if err != nil {
+		return err
+	}
+	audit.Milestone("default_branch_tip", map[string]string{
+		"default_ref":    defaultBranch.Ref,
+		"default_commit": defaultBranch.Commit,
+	})
+
+	// Enumerate tracked file paths at the default-branch commit (this is the
+	// base our patch will be applied against).
+	patchBaseEntries, err := EnumerateTree(ctx, runner, activeAbs, defaultBranch.Commit)
+	if err != nil {
+		return err
+	}
+
 	// Create patchRepo and generate consolidated patch.
 	audit.Milestone("patch_generation_start", nil)
 	result, err := CreatePatchRepoAndGeneratePatch(
@@ -234,10 +252,10 @@ func Run(ctx context.Context, opts RunOptions) error {
 		opts.KeepWorkdir,
 		activeAbs,
 		templateDir,
-		baselineCommit,
+		defaultBranch.Commit,
 		templateLatestCommit,
 		includedPaths,
-		baselineEntries,
+		patchBaseEntries,
 		templateEntries,
 		audit,
 	)
@@ -255,16 +273,6 @@ func Run(ctx context.Context, opts RunOptions) error {
 			return nil
 		}
 		return os.RemoveAll(result.PatchRepoDir)
-	})
-
-	// Find default branch tip and create patch branch.
-	defaultBranch, err := FindDefaultBranchTip(ctx, runner, activeAbs)
-	if err != nil {
-		return err
-	}
-	audit.Milestone("default_branch_tip", map[string]string{
-		"default_ref":    defaultBranch.Ref,
-		"default_commit": defaultBranch.Commit,
 	})
 
 	branchSuffix := time.Now().UTC().Format("20060102T150405Z")
@@ -285,11 +293,66 @@ func Run(ctx context.Context, opts RunOptions) error {
 		return err
 	}
 
-	// Apply patch with three-way support.
-	// `--whitespace=fix` ensures trailing whitespace in the generated patch
-	// doesn't cause `git apply` to hard-fail under stricter whitespace settings.
-	if _, err := runner.Run(ctx, activeAbs, "git", "apply", "--3way", "--index", "--whitespace=fix", result.PatchPath); err != nil {
+	// Apply patch to working tree only (no 3-way, no index updates).
+	// `--whitespace=fix` helps avoid hard-failures due to trailing whitespace
+	// in the generated patch.
+	if _, err := runner.Run(ctx, activeAbs, "git", "apply", "--whitespace=fix", result.PatchPath); err != nil {
 		return fmt.Errorf("git apply failed: %w", err)
+	}
+
+	// Stage only the paths we intended to modify.
+	existingPaths := make([]string, 0, len(includedPaths))
+	missingPaths := make([]string, 0)
+	for _, p := range includedPaths {
+		absPath := filepath.Join(activeAbs, filepath.FromSlash(p))
+		if _, err := os.Lstat(absPath); err == nil {
+			existingPaths = append(existingPaths, p)
+			continue
+		} else if os.IsNotExist(err) {
+			missingPaths = append(missingPaths, p)
+			continue
+		} else {
+			return fmt.Errorf("lstat %q: %w", absPath, err)
+		}
+	}
+
+	const chunkSize = 500
+	// Stage existing paths (including newly created ones).
+	for i := 0; i < len(existingPaths); i += chunkSize {
+		j := i + chunkSize
+		if j > len(existingPaths) {
+			j = len(existingPaths)
+		}
+		addArgs := append([]string{"add", "--"}, existingPaths[i:j]...)
+		if _, err := runner.Run(ctx, activeAbs, "git", addArgs...); err != nil {
+			return fmt.Errorf("git add (existing) failed: %w", err)
+		}
+	}
+	// Stage deletions by only updating index entries that already exist.
+	// This avoids fatal pathspec errors for paths that were never tracked in
+	// the branch we checked out.
+	for i := 0; i < len(missingPaths); i += chunkSize {
+		j := i + chunkSize
+		if j > len(missingPaths) {
+			j = len(missingPaths)
+		}
+		lsArgs := append([]string{"ls-files", "--"}, missingPaths[i:j]...)
+		lsOut, err := runner.Git(ctx, activeAbs, lsArgs...)
+		if err != nil {
+			return fmt.Errorf("git ls-files failed: %w", err)
+		}
+		lsOut = strings.TrimSpace(lsOut)
+		if lsOut == "" {
+			continue
+		}
+		trackedMissing := strings.Split(lsOut, "\n")
+		if len(trackedMissing) == 0 {
+			continue
+		}
+		addUArgs := append([]string{"add", "-u", "--"}, trackedMissing...)
+		if _, err := runner.Run(ctx, activeAbs, "git", addUArgs...); err != nil {
+			return fmt.Errorf("git add (deletions) failed: %w", err)
+		}
 	}
 
 	audit.Milestone("apply_patch_done", nil)
