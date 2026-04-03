@@ -76,13 +76,18 @@ func Run(ctx context.Context, opts RunOptions) error {
 	if strings.TrimSpace(opts.ActiveProject) == "" {
 		opts.ActiveProject = "."
 	}
+	feedback, err := newFeedback()
+	if err != nil {
+		return err
+	}
+	defer feedback.Close()
 
 	activeAbs, err := resolveAbs(opts.ActiveProject)
 	if err != nil {
 		return err
 	}
-	// Per requirements: create audit.log in the active project directory.
-	auditPath := filepath.Join(activeAbs, "audit.log")
+	// Per requirements: create patch-audit.log in the active project directory.
+	auditPath := filepath.Join(activeAbs, "patch-audit.log")
 
 	audit, err := gitutil.NewAuditLogger(auditPath, map[string]any{
 		"template_input": opts.TemplateInput,
@@ -97,20 +102,32 @@ func Run(ctx context.Context, opts RunOptions) error {
 
 	runner := gitutil.NewRunner(10*time.Minute, audit)
 
-	audit.Milestone("validate_active_repo", map[string]string{
-		"active_dir": activeAbs,
-	})
-	if err := ensureGitWorkTree(ctx, runner, activeAbs); err != nil {
-		return fmt.Errorf("active project is not a git work tree: %w", err)
+	if err := runStep(feedback, "validate_active_repo", func() error {
+		audit.Milestone("validate_active_repo", map[string]string{
+			"active_dir": activeAbs,
+		})
+		if err := ensureGitWorkTree(ctx, runner, activeAbs); err != nil {
+			return fmt.Errorf("active project is not a git work tree: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	// Resolve baseline root commit.
-	audit.Milestone("baseline_selection_start", nil)
-	baselineCommit, err := FindBaselineRootCommit(ctx, runner, activeAbs)
-	if err != nil {
+	baselineCommit := ""
+	if err := runStep(feedback, "baseline_selection", func() error {
+		audit.Milestone("baseline_selection_start", nil)
+		var stepErr error
+		baselineCommit, stepErr = FindBaselineRootCommit(ctx, runner, activeAbs)
+		if stepErr != nil {
+			return stepErr
+		}
+		audit.Milestone("baseline_selection_done", map[string]string{"baseline_commit": baselineCommit})
+		return nil
+	}); err != nil {
 		return err
 	}
-	audit.Milestone("baseline_selection_done", map[string]string{"baseline_commit": baselineCommit})
 
 	// Resolve template repo: clone only when input is a URL.
 	workdirParent := defaultWorkdirParent(opts)
@@ -126,54 +143,60 @@ func Run(ctx context.Context, opts RunOptions) error {
 
 	templateIsURL := isProbablyURL(opts.TemplateInput)
 	templateDir := ""
-	audit.Milestone("template_resolution_start", map[string]string{
-		"template_input": opts.TemplateInput,
-		"is_url":         fmt.Sprintf("%v", templateIsURL),
-	})
-
-	if templateIsURL {
-		// Clone the template to a temp directory.
-		templateDir, err = os.MkdirTemp(workdirParent, "git-template-patcher-template-*")
-		if err != nil {
-			return err
-		}
-		// git clone expects a parent dir; clone into the created directory name itself.
-		cloneParent := filepath.Dir(templateDir)
-		cloneName := filepath.Base(templateDir)
-		cloneCmdArgs := []string{"clone", "--no-tags", "--depth", "1", opts.TemplateInput, cloneName}
-		// Run clone from cloneParent so --depth works as expected.
-		if _, err := runner.Run(ctx, cloneParent, "git", cloneCmdArgs...); err != nil {
-			return err
-		}
-		addCleanup(func() error {
-			if opts.KeepWorkdir {
-				return nil
-			}
-			return os.RemoveAll(templateDir)
+	if err := runStep(feedback, "template_resolution", func() error {
+		audit.Milestone("template_resolution_start", map[string]string{
+			"template_input": opts.TemplateInput,
+			"is_url":         fmt.Sprintf("%v", templateIsURL),
 		})
-	} else {
-		templateDir, err = resolveAbs(opts.TemplateInput)
-		if err != nil {
-			return err
+		if templateIsURL {
+			// Clone the template to a temp directory.
+			templateDir, err = os.MkdirTemp(workdirParent, "git-template-patcher-template-*")
+			if err != nil {
+				return err
+			}
+			// git clone expects a parent dir; clone into the created directory name itself.
+			cloneParent := filepath.Dir(templateDir)
+			cloneName := filepath.Base(templateDir)
+			cloneCmdArgs := []string{"clone", "--no-tags", "--depth", "1", opts.TemplateInput, cloneName}
+			// Run clone from cloneParent so --depth works as expected.
+			if _, err := runner.Run(ctx, cloneParent, "git", cloneCmdArgs...); err != nil {
+				return err
+			}
+			addCleanup(func() error {
+				if opts.KeepWorkdir {
+					return nil
+				}
+				return os.RemoveAll(templateDir)
+			})
+		} else {
+			templateDir, err = resolveAbs(opts.TemplateInput)
+			if err != nil {
+				return err
+			}
 		}
-	}
-	if err != nil {
+		audit.Milestone("template_resolution_done", map[string]string{"template_dir": templateDir})
+		return nil
+	}); err != nil {
 		return err
 	}
-	audit.Milestone("template_resolution_done", map[string]string{"template_dir": templateDir})
 
-	// Validate template is a git repo (we only need HEAD tree for latest commit).
-	if _, err := runner.Git(ctx, templateDir, "rev-parse", "--verify", "HEAD"); err != nil {
-		return fmt.Errorf("template repository is invalid: %w", err)
-	}
-
-	// Determine template latest commit.
-	templateLatestCommit, err := runner.Git(ctx, templateDir, "rev-parse", "HEAD")
-	if err != nil {
+	templateLatestCommit := ""
+	if err := runStep(feedback, "template_latest_commit", func() error {
+		// Validate template is a git repo (we only need HEAD tree for latest commit).
+		if _, err := runner.Git(ctx, templateDir, "rev-parse", "--verify", "HEAD"); err != nil {
+			return fmt.Errorf("template repository is invalid: %w", err)
+		}
+		var stepErr error
+		templateLatestCommit, stepErr = runner.Git(ctx, templateDir, "rev-parse", "HEAD")
+		if stepErr != nil {
+			return stepErr
+		}
+		templateLatestCommit = strings.TrimSpace(templateLatestCommit)
+		audit.Milestone("template_latest_commit", map[string]string{"template_latest_commit": templateLatestCommit})
+		return nil
+	}); err != nil {
 		return err
 	}
-	templateLatestCommit = strings.TrimSpace(templateLatestCommit)
-	audit.Milestone("template_latest_commit", map[string]string{"template_latest_commit": templateLatestCommit})
 
 	// Enumerate tracked file paths for baseline and template latest.
 	baselineEntries, err := EnumerateTree(ctx, runner, activeAbs, baselineCommit)
@@ -199,17 +222,24 @@ func Run(ctx context.Context, opts RunOptions) error {
 	}
 	sort.Strings(candidatePaths)
 
-	audit.Milestone("ignore_filter_start", map[string]string{
-		"candidate_paths_count": fmt.Sprintf("%d", len(candidatePaths)),
-	})
-	includedPaths, err := FilterNonIgnoredPaths(ctx, runner, templateDir, candidatePaths)
-	if err != nil {
+	var includedPaths []string
+	if err := runStep(feedback, "ignore_filter", func() error {
+		audit.Milestone("ignore_filter_start", map[string]string{
+			"candidate_paths_count": fmt.Sprintf("%d", len(candidatePaths)),
+		})
+		var stepErr error
+		includedPaths, stepErr = FilterNonIgnoredPaths(ctx, runner, templateDir, candidatePaths)
+		if stepErr != nil {
+			return stepErr
+		}
+		sort.Strings(includedPaths)
+		audit.Milestone("ignore_filter_done", map[string]string{
+			"included_paths_count": fmt.Sprintf("%d", len(includedPaths)),
+		})
+		return nil
+	}); err != nil {
 		return err
 	}
-	sort.Strings(includedPaths)
-	audit.Milestone("ignore_filter_done", map[string]string{
-		"included_paths_count": fmt.Sprintf("%d", len(includedPaths)),
-	})
 
 	if len(includedPaths) == 0 {
 		audit.Milestone("no_non_ignored_paths", map[string]string{
@@ -221,20 +251,27 @@ func Run(ctx context.Context, opts RunOptions) error {
 		for _, fn := range cleanups {
 			_ = fn()
 		}
-		fmt.Println("No non-ignored template changes to apply.")
+		feedback.FinalMessage("No non-ignored template changes to apply.")
 		return nil
 	}
 
 	// Find default branch tip early so the generated patch is based on the
 	// same tree state we're going to apply it to (no need for `--3way`).
-	defaultBranch, err := FindDefaultBranchTip(ctx, runner, activeAbs)
-	if err != nil {
+	defaultBranch := DefaultBranch{}
+	if err := runStep(feedback, "default_branch_tip", func() error {
+		var stepErr error
+		defaultBranch, stepErr = FindDefaultBranchTip(ctx, runner, activeAbs)
+		if stepErr != nil {
+			return stepErr
+		}
+		audit.Milestone("default_branch_tip", map[string]string{
+			"default_ref":    defaultBranch.Ref,
+			"default_commit": defaultBranch.Commit,
+		})
+		return nil
+	}); err != nil {
 		return err
 	}
-	audit.Milestone("default_branch_tip", map[string]string{
-		"default_ref":    defaultBranch.Ref,
-		"default_commit": defaultBranch.Commit,
-	})
 
 	// Enumerate tracked file paths at the default-branch commit (this is the
 	// base our patch will be applied against).
@@ -244,29 +281,37 @@ func Run(ctx context.Context, opts RunOptions) error {
 	}
 
 	// Create patchRepo and generate consolidated patch.
-	audit.Milestone("patch_generation_start", nil)
-	result, err := CreatePatchRepoAndGeneratePatch(
-		ctx,
-		runner,
-		workdirParent,
-		opts.KeepWorkdir,
-		activeAbs,
-		templateDir,
-		defaultBranch.Commit,
-		templateLatestCommit,
-		includedPaths,
-		patchBaseEntries,
-		templateEntries,
-		audit,
-	)
-	if err != nil {
+	result := &PatchRepoResult{}
+	if err := runStep(feedback, "patch_generation", func() error {
+		audit.Milestone("patch_generation_start", nil)
+		var stepErr error
+		result, stepErr = CreatePatchRepoAndGeneratePatch(
+			ctx,
+			runner,
+			feedback,
+			workdirParent,
+			opts.KeepWorkdir,
+			activeAbs,
+			templateDir,
+			defaultBranch.Commit,
+			templateLatestCommit,
+			includedPaths,
+			patchBaseEntries,
+			templateEntries,
+			audit,
+		)
+		if stepErr != nil {
+			return stepErr
+		}
+		audit.Milestone("patch_generation_done", map[string]string{
+			"patch_path":          result.PatchPath,
+			"patch_repo_baseline": result.BaselineOID,
+			"patch_repo_template": result.TemplateOID,
+		})
+		return nil
+	}); err != nil {
 		return err
 	}
-	audit.Milestone("patch_generation_done", map[string]string{
-		"patch_path":          result.PatchPath,
-		"patch_repo_baseline": result.BaselineOID,
-		"patch_repo_template": result.TemplateOID,
-	})
 
 	addCleanup(func() error {
 		if opts.KeepWorkdir {
@@ -281,96 +326,117 @@ func Run(ctx context.Context, opts RunOptions) error {
 	branchName = strings.ReplaceAll(branchName, " ", "-")
 	branchName = strings.ReplaceAll(branchName, "/", "-")
 
-	audit.Milestone("checkout_patch_branch_start", map[string]string{
-		"branch": branchName,
-	})
-	// Ensure the branch doesn't already exist.
-	if _, err := runner.Run(ctx, activeAbs, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branchName); err == nil {
-		return fmt.Errorf("patch branch already exists: %s", branchName)
-	}
-
-	if _, err := runner.Run(ctx, activeAbs, "git", "checkout", "-b", branchName, defaultBranch.Commit); err != nil {
+	if err := runStep(feedback, "checkout_patch_branch", func() error {
+		audit.Milestone("checkout_patch_branch_start", map[string]string{
+			"branch": branchName,
+		})
+		// Ensure the branch doesn't already exist.
+		if _, err := runner.Run(ctx, activeAbs, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branchName); err == nil {
+			return fmt.Errorf("patch branch already exists: %s", branchName)
+		}
+		if _, err := runner.Run(ctx, activeAbs, "git", "checkout", "-b", branchName, defaultBranch.Commit); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 
 	// Apply patch to working tree only (no 3-way, no index updates).
 	// `--whitespace=fix` helps avoid hard-failures due to trailing whitespace
 	// in the generated patch.
-	if _, err := runner.Run(ctx, activeAbs, "git", "apply", "--whitespace=fix", result.PatchPath); err != nil {
-		return fmt.Errorf("git apply failed: %w", err)
+	if err := runStep(feedback, "apply_patch", func() error {
+		if _, err := runner.Run(ctx, activeAbs, "git", "apply", "--whitespace=fix", result.PatchPath); err != nil {
+			return fmt.Errorf("git apply failed: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	// Stage only the paths we intended to modify.
 	existingPaths := make([]string, 0, len(includedPaths))
 	missingPaths := make([]string, 0)
-	for _, p := range includedPaths {
-		absPath := filepath.Join(activeAbs, filepath.FromSlash(p))
-		if _, err := os.Lstat(absPath); err == nil {
-			existingPaths = append(existingPaths, p)
-			continue
-		} else if os.IsNotExist(err) {
-			missingPaths = append(missingPaths, p)
-			continue
-		} else {
-			return fmt.Errorf("lstat %q: %w", absPath, err)
-		}
-	}
-
 	const chunkSize = 500
-	// Stage existing paths (including newly created ones).
-	for i := 0; i < len(existingPaths); i += chunkSize {
-		j := i + chunkSize
-		if j > len(existingPaths) {
-			j = len(existingPaths)
+	if err := runStep(feedback, "stage_changes", func() error {
+		if err := runStep(feedback, "classify_paths_on_disk", func() error {
+			feedback.ProgressInit("classify_paths_on_disk", len(includedPaths))
+			for _, p := range includedPaths {
+				absPath := filepath.Join(activeAbs, filepath.FromSlash(p))
+				if _, err := os.Lstat(absPath); err == nil {
+					existingPaths = append(existingPaths, p)
+				} else if os.IsNotExist(err) {
+					missingPaths = append(missingPaths, p)
+				} else {
+					return fmt.Errorf("lstat %q: %w", absPath, err)
+				}
+				feedback.ProgressAdvance("classify_paths_on_disk", 1)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		addArgs := append([]string{"add", "--"}, existingPaths[i:j]...)
-		if _, err := runner.Run(ctx, activeAbs, "git", addArgs...); err != nil {
-			return fmt.Errorf("git add (existing) failed: %w", err)
+
+		if err := runStep(feedback, "git_add_existing_paths", func() error {
+			feedback.ProgressInit("git_add_existing_paths", chunkCount(len(existingPaths), chunkSize))
+			for i := 0; i < len(existingPaths); i += chunkSize {
+				j := i + chunkSize
+				if j > len(existingPaths) {
+					j = len(existingPaths)
+				}
+				addArgs := append([]string{"add", "--"}, existingPaths[i:j]...)
+				if _, err := runner.Run(ctx, activeAbs, "git", addArgs...); err != nil {
+					return fmt.Errorf("git add (existing) failed: %w", err)
+				}
+				feedback.ProgressAdvance("git_add_existing_paths", 1)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-	}
-	// Stage deletions by only updating index entries that already exist.
-	// This avoids fatal pathspec errors for paths that were never tracked in
-	// the branch we checked out.
-	for i := 0; i < len(missingPaths); i += chunkSize {
-		j := i + chunkSize
-		if j > len(missingPaths) {
-			j = len(missingPaths)
+
+		// Stage deletions by only updating index entries that already exist.
+		// This avoids fatal pathspec errors for paths that were never tracked in
+		// the branch we checked out.
+		if err := runStep(feedback, "git_add_deletions", func() error {
+			feedback.ProgressInit("git_add_deletions", chunkCount(len(missingPaths), chunkSize))
+			for i := 0; i < len(missingPaths); i += chunkSize {
+				j := i + chunkSize
+				if j > len(missingPaths) {
+					j = len(missingPaths)
+				}
+				lsArgs := append([]string{"ls-files", "--"}, missingPaths[i:j]...)
+				lsOut, err := runner.Git(ctx, activeAbs, lsArgs...)
+				if err != nil {
+					return fmt.Errorf("git ls-files failed: %w", err)
+				}
+				lsOut = strings.TrimSpace(lsOut)
+				if lsOut != "" {
+					trackedMissing := strings.Split(lsOut, "\n")
+					if len(trackedMissing) > 0 {
+						addUArgs := append([]string{"add", "-u", "--"}, trackedMissing...)
+						if _, err := runner.Run(ctx, activeAbs, "git", addUArgs...); err != nil {
+							return fmt.Errorf("git add (deletions) failed: %w", err)
+						}
+					}
+				}
+				feedback.ProgressAdvance("git_add_deletions", 1)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		lsArgs := append([]string{"ls-files", "--"}, missingPaths[i:j]...)
-		lsOut, err := runner.Git(ctx, activeAbs, lsArgs...)
-		if err != nil {
-			return fmt.Errorf("git ls-files failed: %w", err)
-		}
-		lsOut = strings.TrimSpace(lsOut)
-		if lsOut == "" {
-			continue
-		}
-		trackedMissing := strings.Split(lsOut, "\n")
-		if len(trackedMissing) == 0 {
-			continue
-		}
-		addUArgs := append([]string{"add", "-u", "--"}, trackedMissing...)
-		if _, err := runner.Run(ctx, activeAbs, "git", addUArgs...); err != nil {
-			return fmt.Errorf("git add (deletions) failed: %w", err)
-		}
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	audit.Milestone("apply_patch_done", nil)
-
-	// Commit result on the patch branch.
-	if _, err := runner.Run(ctx, activeAbs, "git", "commit", "-m", "Update from template"); err != nil {
-		return err
-	}
-	finalCommit, err := runner.Git(ctx, activeAbs, "rev-parse", "HEAD")
-	if err != nil {
-		return err
-	}
-	finalCommit = strings.TrimSpace(finalCommit)
-	audit.Milestone("patch_branch_commit", map[string]string{
+	audit.Milestone("patch_branch_ready_uncommitted", map[string]string{
 		"branch":          branchName,
-		"commit":          finalCommit,
 		"template_commit": templateLatestCommit,
 		"baseline_commit": baselineCommit,
+		"index_state":     "staged_changes_present",
 	})
 
 	// Cleanup work dirs (template + patchRepo) unless requested otherwise.
@@ -378,7 +444,6 @@ func Run(ctx context.Context, opts RunOptions) error {
 		_ = fn()
 	}
 
-	// Final output to user.
-	fmt.Printf("Created patch branch %q and committed %s\n", branchName, finalCommit)
+	feedback.FinalMessage(formatFinal(branchName))
 	return nil
 }

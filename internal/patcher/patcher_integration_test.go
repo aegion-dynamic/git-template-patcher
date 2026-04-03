@@ -111,22 +111,22 @@ func TestIgnoreFilteringAndPatchApplication(t *testing.T) {
 	}
 
 	// Validate audit log exists and includes command/milestone markers.
-	auditBytes, err := os.ReadFile(filepath.Join(activeDir, "audit.log"))
+	auditBytes, err := os.ReadFile(filepath.Join(activeDir, "patch-audit.log"))
 	if err != nil {
-		t.Fatalf("missing audit.log: %v", err)
+		t.Fatalf("missing patch-audit.log: %v", err)
 	}
 	audit := string(auditBytes)
 	if !strings.Contains(audit, `"event":"milestone"`) {
-		t.Fatalf("audit.log missing milestone entries")
+		t.Fatalf("patch-audit.log missing milestone entries")
 	}
 	if !strings.Contains(audit, `"event":"command"`) {
-		t.Fatalf("audit.log missing command entries")
+		t.Fatalf("patch-audit.log missing command entries")
 	}
 	if !strings.Contains(audit, "baseline_selection_done") {
-		t.Fatalf("audit.log missing baseline selection milestone")
+		t.Fatalf("patch-audit.log missing baseline selection milestone")
 	}
 	if !strings.Contains(audit, "template_latest_commit") {
-		t.Fatalf("audit.log missing template latest commit milestone")
+		t.Fatalf("patch-audit.log missing template latest commit milestone")
 	}
 }
 

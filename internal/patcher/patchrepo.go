@@ -77,6 +77,7 @@ func materializePath(ctx context.Context, r *gitutil.Runner, srcRepoDir, srcComm
 func CreatePatchRepoAndGeneratePatch(
 	ctx context.Context,
 	r *gitutil.Runner,
+	feedback Feedback,
 	workdirParent string,
 	keepWorkdir bool,
 	activeDir string,
@@ -104,32 +105,55 @@ func CreatePatchRepoAndGeneratePatch(
 	// Ensure patchRepo cleanup is handled by caller (audit log depends on final patch file existing).
 	patchPath := filepath.Join(patchRepoDir, "consolidated.patch")
 
-	if _, err := r.Run(ctx, patchRepoDir, "git", "init"); err != nil {
-		return nil, err
-	}
-	// Set a local user for deterministic commits (avoids reliance on global git config).
-	if _, err := r.Run(ctx, patchRepoDir, "git", "config", "user.email", "git-template-patcher@example.com"); err != nil {
-		return nil, err
-	}
-	if _, err := r.Run(ctx, patchRepoDir, "git", "config", "user.name", "git-template-patcher"); err != nil {
+	if err := runStep(feedback, "patch_repo_init", func() error {
+		if _, err := r.Run(ctx, patchRepoDir, "git", "init"); err != nil {
+			return err
+		}
+		// Set a local user for deterministic commits (avoids reliance on global git config).
+		if _, err := r.Run(ctx, patchRepoDir, "git", "config", "user.email", "git-template-patcher@example.com"); err != nil {
+			return err
+		}
+		if _, err := r.Run(ctx, patchRepoDir, "git", "config", "user.name", "git-template-patcher"); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 
 	// Commit A: baseline snapshot.
-	for _, p := range includedPaths {
-		meta, ok := baselineEntries[p]
-		if !ok {
-			// Absent in baseline => must be absent in commit A.
-			continue
+	if err := runStep(feedback, "materialize_baseline_snapshot", func() error {
+		total := 0
+		for _, p := range includedPaths {
+			if _, ok := baselineEntries[p]; ok {
+				total++
+			}
 		}
-		if err := materializePath(ctx, r, activeDir, baselineCommit, patchRepoDir, p, meta); err != nil {
-			return nil, err
+		feedback.ProgressInit("materialize_baseline_snapshot", total)
+		for _, p := range includedPaths {
+			meta, ok := baselineEntries[p]
+			if !ok {
+				// Absent in baseline => must be absent in commit A.
+				continue
+			}
+			if err := materializePath(ctx, r, activeDir, baselineCommit, patchRepoDir, p, meta); err != nil {
+				return err
+			}
+			feedback.ProgressAdvance("materialize_baseline_snapshot", 1)
 		}
-	}
-	if _, err := r.Run(ctx, patchRepoDir, "git", "add", "-A"); err != nil {
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if _, err := r.Run(ctx, patchRepoDir, "git", "commit", "-m", "baseline"); err != nil {
+	if err := runStep(feedback, "commit_baseline", func() error {
+		if _, err := r.Run(ctx, patchRepoDir, "git", "add", "-A"); err != nil {
+			return err
+		}
+		if _, err := r.Run(ctx, patchRepoDir, "git", "commit", "-m", "baseline"); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	baselineOID, err := r.Git(ctx, patchRepoDir, "rev-parse", "HEAD")
@@ -139,24 +163,49 @@ func CreatePatchRepoAndGeneratePatch(
 
 	// Commit B: template-latest-filtered snapshot.
 	// Remove all included paths from commit A working tree first.
-	for _, p := range includedPaths {
-		dstPath := filepath.Join(patchRepoDir, filepath.FromSlash(p))
-		_ = os.RemoveAll(dstPath)
-	}
-	for _, p := range includedPaths {
-		meta, ok := templateEntries[p]
-		if !ok {
-			// Absent in template latest => must be absent in commit B.
-			continue
+	if err := runStep(feedback, "reset_patch_repo_for_template_snapshot", func() error {
+		feedback.ProgressInit("reset_patch_repo_for_template_snapshot", len(includedPaths))
+		for _, p := range includedPaths {
+			dstPath := filepath.Join(patchRepoDir, filepath.FromSlash(p))
+			_ = os.RemoveAll(dstPath)
+			feedback.ProgressAdvance("reset_patch_repo_for_template_snapshot", 1)
 		}
-		if err := materializePath(ctx, r, templateDir, templateLatestCommit, patchRepoDir, p, meta); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := r.Run(ctx, patchRepoDir, "git", "add", "-A"); err != nil {
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if _, err := r.Run(ctx, patchRepoDir, "git", "commit", "-m", "template-latest-filtered"); err != nil {
+	if err := runStep(feedback, "materialize_template_snapshot", func() error {
+		total := 0
+		for _, p := range includedPaths {
+			if _, ok := templateEntries[p]; ok {
+				total++
+			}
+		}
+		feedback.ProgressInit("materialize_template_snapshot", total)
+		for _, p := range includedPaths {
+			meta, ok := templateEntries[p]
+			if !ok {
+				// Absent in template latest => must be absent in commit B.
+				continue
+			}
+			if err := materializePath(ctx, r, templateDir, templateLatestCommit, patchRepoDir, p, meta); err != nil {
+				return err
+			}
+			feedback.ProgressAdvance("materialize_template_snapshot", 1)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := runStep(feedback, "commit_template_snapshot", func() error {
+		if _, err := r.Run(ctx, patchRepoDir, "git", "add", "-A"); err != nil {
+			return err
+		}
+		if _, err := r.Run(ctx, patchRepoDir, "git", "commit", "-m", "template-latest-filtered"); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	templateOID, err := r.Git(ctx, patchRepoDir, "rev-parse", "HEAD")
@@ -173,11 +222,16 @@ func CreatePatchRepoAndGeneratePatch(
 	}
 
 	// Generate consolidated patch (diff between patchRepo commits).
-	patchBytes, _, _, err := r.RunBytes(ctx, patchRepoDir, "git", "diff", "--binary", baselineOID+".."+templateOID)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(patchPath, patchBytes, 0o644); err != nil {
+	if err := runStep(feedback, "generate_consolidated_patch", func() error {
+		patchBytes, _, _, err := r.RunBytes(ctx, patchRepoDir, "git", "diff", "--binary", baselineOID+".."+templateOID)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(patchPath, patchBytes, 0o644); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 

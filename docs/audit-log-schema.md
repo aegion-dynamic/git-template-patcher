@@ -1,6 +1,6 @@
-# `audit.log` schema
+# `patch-audit.log` schema
 
-The CLI writes an `audit.log` file into the **active project directory** (the directory passed via `--project`, or the current working directory if omitted).
+The CLI writes a `patch-audit.log` file into the **active project directory** (the directory passed via `--project`, or the current working directory if omitted).
 
 The file is **line-delimited JSON** (JSONL): each line is a single JSON object.
 
@@ -16,7 +16,7 @@ Shape:
 ```json
 {
   "event": "run_start",
-  "path": "/absolute/path/to/active/audit.log",
+  "path": "/absolute/path/to/active/patch-audit.log",
   "meta": {
     "template_input": "...",
     "active_project": "...",
@@ -53,7 +53,7 @@ Some examples emitted by `internal/patcher/patcher.go` and `internal/patcher/pat
 - `patch_repo_commits` (details include `patch_repo_dir`, `baseline_oid`, `template_oid`)
 - `default_branch_tip` (details include `default_ref`, `default_commit`)
 - `checkout_patch_branch_start` (details include `branch`)
-- `patch_branch_commit` (details include `branch`, `commit`, `template_commit`, `baseline_commit`)
+- `patch_branch_ready_uncommitted` (details include `branch`, `template_commit`, `baseline_commit`, `index_state`)
 
 ## Event: `command`
 Emitted for every external process invocation routed through `internal/gitutil.Runner`.

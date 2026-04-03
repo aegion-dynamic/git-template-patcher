@@ -32,7 +32,7 @@ func NewAuditLogger(path string, metadata map[string]any) (*AuditLogger, error) 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.Create(path)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +124,7 @@ func truncate(s string, max int) string {
 	return s[:max] + fmt.Sprintf("\n[truncated to %d bytes]", max)
 }
 
-// Run executes a command and logs it to audit.log. All git commands should be routed through this helper.
+// Run executes a command and logs it to patch-audit.log. All git commands should be routed through this helper.
 func (r *Runner) Run(ctx context.Context, dir, name string, args ...string) (CommandResult, error) {
 	return r.runInternal(ctx, dir, name, nil, args...)
 }

@@ -18,9 +18,9 @@ At a high level, the tool:
 6. Creates a patch branch in the active project and applies the consolidated patch.
 7. Commits the updated branch.
 
-An `audit.log` is written into the active project directory to record milestones + every executed command + results.
+A `patch-audit.log` is written into the active project directory to record milestones + every executed command + results.
 
-For `audit.log` event formats, see: [`docs/audit-log-schema.md`](docs/audit-log-schema.md).
+For `patch-audit.log` event formats, see: [`docs/audit-log-schema.md`](docs/audit-log-schema.md).
 
 ## Entry point and CLI parsing
 
@@ -46,13 +46,13 @@ The core algorithm lives in:
 
 `func Run(ctx context.Context, opts RunOptions) error`
 
-#### 1) Initialize options and start `audit.log`
+#### 1) Initialize options and start `patch-audit.log`
 
 `Run(...)` resolves:
 - `activeAbs := filepath.Abs(opts.ActiveProject)`
 
 Then writes:
-- `audit.log` into `activeAbs` via `gitutil.NewAuditLogger(...)`
+- `patch-audit.log` into `activeAbs` via `gitutil.NewAuditLogger(...)`
 
 It also creates:
 - `runner := gitutil.NewRunner(10*time.Minute, audit)`
@@ -248,14 +248,21 @@ Then checks it doesn’t exist and runs:
 ### Apply and commit
 
 Patch application runs:
-- `git apply --3way --index <patchPath>`
+- `git apply --whitespace=fix <patchPath>`
 
-Then it commits:
-- `git commit -m "Update from template"`
+Then the tool stages only intended paths:
+- existing files: `git add -- <paths>`
+- tracked deletions: `git add -u -- <tracked-deletion-paths>`
+
+It intentionally does **not** commit after applying/staging the patch. This lets users:
+- inspect the staged diff
+- unstage or modify specific files
+- create a custom commit message
+- split into multiple commits if needed
 
 Finally it logs:
-- `patch_branch_commit` milestone including:
-  - the new commit SHA
+- `patch_branch_ready_uncommitted` milestone including:
+  - the branch name
   - baseline commit SHA
   - template latest commit SHA
 

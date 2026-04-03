@@ -80,11 +80,11 @@ flowchart TB
   J1 --> J2["git checkout -b <branch> <defaultCommit>"]
 
   J2 --> K[Apply patch]
-  K --> K1["git apply --3way --index consolidated.patch"]
-  K1 --> L[Commit changes]
-  L --> L1["git commit -m 'Update from template'"]
+  K --> K1["git apply --whitespace=fix consolidated.patch"]
+  K1 --> K2["Stage intended paths (git add -- <paths>, git add -u -- <tracked-deletions>)"]
+  K2 --> L["Leave changes uncommitted for user review"]
 
-  L1 --> M[Write final audit milestone + print result]
+  L --> M[Write final audit milestone + print result]
 ```
 
 ## Versioning / tags
