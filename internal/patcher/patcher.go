@@ -1,0 +1,319 @@
+package patcher
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/aegion-dynamic/git-template-patcher/internal/gitutil"
+)
+
+type RunOptions struct {
+	TemplateInput string
+	ActiveProject string
+	Workdir       string
+	BranchPrefix  string
+	KeepWorkdir   bool
+}
+
+func isProbablyURL(s string) bool {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "://") {
+		return true
+	}
+	// git@github.com:org/repo.git style
+	if strings.HasPrefix(s, "git@") {
+		return true
+	}
+	// ssh://user@host/path
+	if strings.HasPrefix(s, "ssh://") {
+		return true
+	}
+	// Treat scp-like syntax "user@host:repo" as URL-ish.
+	if regexp.MustCompile(`^[^@]+@[^:]+:.+`).MatchString(s) {
+		return true
+	}
+
+	// Best effort: if it parses as a URL with scheme, consider it URL.
+	if u, err := url.Parse(s); err == nil && u.Scheme != "" {
+		return true
+	}
+	return false
+}
+
+func resolveAbs(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	return filepath.Abs(path)
+}
+
+func ensureGitWorkTree(ctx context.Context, runner *gitutil.Runner, dir string) error {
+	_, err := runner.Git(ctx, dir, "rev-parse", "--is-inside-work-tree")
+	return err
+}
+
+func defaultWorkdirParent(opts RunOptions) string {
+	if opts.Workdir != "" {
+		return opts.Workdir
+	}
+	return os.TempDir()
+}
+
+func Run(ctx context.Context, opts RunOptions) error {
+	if strings.TrimSpace(opts.TemplateInput) == "" {
+		return fmt.Errorf("--template is required")
+	}
+	if strings.TrimSpace(opts.BranchPrefix) == "" {
+		opts.BranchPrefix = "template-patch-"
+	}
+	if strings.TrimSpace(opts.ActiveProject) == "" {
+		opts.ActiveProject = "."
+	}
+
+	activeAbs, err := resolveAbs(opts.ActiveProject)
+	if err != nil {
+		return err
+	}
+	// Per requirements: create audit.log in the active project directory.
+	auditPath := filepath.Join(activeAbs, "audit.log")
+
+	audit, err := gitutil.NewAuditLogger(auditPath, map[string]any{
+		"template_input": opts.TemplateInput,
+		"active_project": activeAbs,
+		"workdir":        opts.Workdir,
+		"keep_workdir":   opts.KeepWorkdir,
+	})
+	if err != nil {
+		return err
+	}
+	defer audit.Close()
+
+	runner := gitutil.NewRunner(10*time.Minute, audit)
+
+	audit.Milestone("validate_active_repo", map[string]string{
+		"active_dir": activeAbs,
+	})
+	if err := ensureGitWorkTree(ctx, runner, activeAbs); err != nil {
+		return fmt.Errorf("active project is not a git work tree: %w", err)
+	}
+
+	// Resolve baseline root commit.
+	audit.Milestone("baseline_selection_start", nil)
+	baselineCommit, err := FindBaselineRootCommit(ctx, runner, activeAbs)
+	if err != nil {
+		return err
+	}
+	audit.Milestone("baseline_selection_done", map[string]string{"baseline_commit": baselineCommit})
+
+	// Resolve template repo: clone only when input is a URL.
+	workdirParent := defaultWorkdirParent(opts)
+	if err := os.MkdirAll(workdirParent, 0o755); err != nil {
+		return err
+	}
+
+	type cleanupFn func() error
+	var cleanups []cleanupFn
+	addCleanup := func(fn cleanupFn) {
+		cleanups = append(cleanups, fn)
+	}
+
+	templateIsURL := isProbablyURL(opts.TemplateInput)
+	templateDir := ""
+	audit.Milestone("template_resolution_start", map[string]string{
+		"template_input": opts.TemplateInput,
+		"is_url":         fmt.Sprintf("%v", templateIsURL),
+	})
+
+	if templateIsURL {
+		// Clone the template to a temp directory.
+		templateDir, err = os.MkdirTemp(workdirParent, "git-template-patcher-template-*")
+		if err != nil {
+			return err
+		}
+		// git clone expects a parent dir; clone into the created directory name itself.
+		cloneParent := filepath.Dir(templateDir)
+		cloneName := filepath.Base(templateDir)
+		cloneCmdArgs := []string{"clone", "--no-tags", "--depth", "1", opts.TemplateInput, cloneName}
+		// Run clone from cloneParent so --depth works as expected.
+		if _, err := runner.Run(ctx, cloneParent, "git", cloneCmdArgs...); err != nil {
+			return err
+		}
+		addCleanup(func() error {
+			if opts.KeepWorkdir {
+				return nil
+			}
+			return os.RemoveAll(templateDir)
+		})
+	} else {
+		templateDir, err = resolveAbs(opts.TemplateInput)
+		if err != nil {
+			return err
+		}
+	}
+	if err != nil {
+		return err
+	}
+	audit.Milestone("template_resolution_done", map[string]string{"template_dir": templateDir})
+
+	// Validate template is a git repo (we only need HEAD tree for latest commit).
+	if _, err := runner.Git(ctx, templateDir, "rev-parse", "--verify", "HEAD"); err != nil {
+		return fmt.Errorf("template repository is invalid: %w", err)
+	}
+
+	// Determine template latest commit.
+	templateLatestCommit, err := runner.Git(ctx, templateDir, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	templateLatestCommit = strings.TrimSpace(templateLatestCommit)
+	audit.Milestone("template_latest_commit", map[string]string{"template_latest_commit": templateLatestCommit})
+
+	// Enumerate tracked file paths for baseline and template latest.
+	baselineEntries, err := EnumerateTree(ctx, runner, activeAbs, baselineCommit)
+	if err != nil {
+		return err
+	}
+	templateEntries, err := EnumerateTree(ctx, runner, templateDir, templateLatestCommit)
+	if err != nil {
+		return err
+	}
+
+	// Union candidate paths and filter by template ignore rules.
+	candidateSet := make(map[string]struct{}, len(baselineEntries)+len(templateEntries))
+	for p := range baselineEntries {
+		candidateSet[p] = struct{}{}
+	}
+	for p := range templateEntries {
+		candidateSet[p] = struct{}{}
+	}
+	candidatePaths := make([]string, 0, len(candidateSet))
+	for p := range candidateSet {
+		candidatePaths = append(candidatePaths, p)
+	}
+	sort.Strings(candidatePaths)
+
+	audit.Milestone("ignore_filter_start", map[string]string{
+		"candidate_paths_count": fmt.Sprintf("%d", len(candidatePaths)),
+	})
+	includedPaths, err := FilterNonIgnoredPaths(ctx, runner, templateDir, candidatePaths)
+	if err != nil {
+		return err
+	}
+	sort.Strings(includedPaths)
+	audit.Milestone("ignore_filter_done", map[string]string{
+		"included_paths_count": fmt.Sprintf("%d", len(includedPaths)),
+	})
+
+	if len(includedPaths) == 0 {
+		audit.Milestone("no_non_ignored_paths", map[string]string{
+			"baseline_commit":        baselineCommit,
+			"template_commit":        templateLatestCommit,
+			"default_included_count": "0",
+		})
+		// Cleanup work dirs (template + patchRepo) unless requested otherwise.
+		for _, fn := range cleanups {
+			_ = fn()
+		}
+		fmt.Println("No non-ignored template changes to apply.")
+		return nil
+	}
+
+	// Create patchRepo and generate consolidated patch.
+	audit.Milestone("patch_generation_start", nil)
+	result, err := CreatePatchRepoAndGeneratePatch(
+		ctx,
+		runner,
+		workdirParent,
+		opts.KeepWorkdir,
+		activeAbs,
+		templateDir,
+		baselineCommit,
+		templateLatestCommit,
+		includedPaths,
+		baselineEntries,
+		templateEntries,
+		audit,
+	)
+	if err != nil {
+		return err
+	}
+	audit.Milestone("patch_generation_done", map[string]string{
+		"patch_path":          result.PatchPath,
+		"patch_repo_baseline": result.BaselineOID,
+		"patch_repo_template": result.TemplateOID,
+	})
+
+	addCleanup(func() error {
+		if opts.KeepWorkdir {
+			return nil
+		}
+		return os.RemoveAll(result.PatchRepoDir)
+	})
+
+	// Find default branch tip and create patch branch.
+	defaultBranch, err := FindDefaultBranchTip(ctx, runner, activeAbs)
+	if err != nil {
+		return err
+	}
+	audit.Milestone("default_branch_tip", map[string]string{
+		"default_ref":    defaultBranch.Ref,
+		"default_commit": defaultBranch.Commit,
+	})
+
+	branchSuffix := time.Now().UTC().Format("20060102T150405Z")
+	branchName := opts.BranchPrefix + branchSuffix
+	branchName = strings.TrimSpace(branchName)
+	branchName = strings.ReplaceAll(branchName, " ", "-")
+	branchName = strings.ReplaceAll(branchName, "/", "-")
+
+	audit.Milestone("checkout_patch_branch_start", map[string]string{
+		"branch": branchName,
+	})
+	// Ensure the branch doesn't already exist.
+	if _, err := runner.Run(ctx, activeAbs, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branchName); err == nil {
+		return fmt.Errorf("patch branch already exists: %s", branchName)
+	}
+
+	if _, err := runner.Run(ctx, activeAbs, "git", "checkout", "-b", branchName, defaultBranch.Commit); err != nil {
+		return err
+	}
+
+	// Apply patch with three-way support.
+	if _, err := runner.Run(ctx, activeAbs, "git", "apply", "--3way", "--index", result.PatchPath); err != nil {
+		return fmt.Errorf("git apply failed: %w", err)
+	}
+
+	audit.Milestone("apply_patch_done", nil)
+
+	// Commit result on the patch branch.
+	if _, err := runner.Run(ctx, activeAbs, "git", "commit", "-m", "Update from template"); err != nil {
+		return err
+	}
+	finalCommit, err := runner.Git(ctx, activeAbs, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	finalCommit = strings.TrimSpace(finalCommit)
+	audit.Milestone("patch_branch_commit", map[string]string{
+		"branch":          branchName,
+		"commit":          finalCommit,
+		"template_commit": templateLatestCommit,
+		"baseline_commit": baselineCommit,
+	})
+
+	// Cleanup work dirs (template + patchRepo) unless requested otherwise.
+	for _, fn := range cleanups {
+		_ = fn()
+	}
+
+	// Final output to user.
+	fmt.Printf("Created patch branch %q and committed %s\n", branchName, finalCommit)
+	return nil
+}

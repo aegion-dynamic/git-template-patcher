@@ -1,0 +1,35 @@
+project_name: git-template-patcher
+
+builds:
+  - id: git-template-patcher
+    main: .
+    binary: git-template-patcher
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: windows
+        goarch: arm64
+    ldflags:
+      - -s -w
+
+archives:
+  - id: default
+    builds:
+      - git-template-patcher
+    format: tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    wrap_in_directory: false
+    format_overrides:
+      - goos: windows
+        format: zip
+
+checksum:
+  algorithm: sha256
+
