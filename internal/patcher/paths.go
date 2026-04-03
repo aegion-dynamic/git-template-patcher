@@ -18,7 +18,8 @@ type PathMeta struct {
 func EnumerateTree(ctx context.Context, r *gitutil.Runner, repoDir, commit string) (map[string]PathMeta, error) {
 	// Use a delimiter that is unlikely to appear in paths.
 	format := "%(objectmode)|%(objecttype)|%(path)"
-	stdout, _, _, err := r.RunBytes(ctx, repoDir, "git", "ls-tree", "-r", "--format", format, commit)
+	// Some git versions only accept `--format=<value>` (not `--format <value>`).
+	stdout, _, _, err := r.RunBytes(ctx, repoDir, "git", "ls-tree", "-r", "--format="+format, commit)
 	if err != nil {
 		return nil, err
 	}

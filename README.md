@@ -58,7 +58,7 @@ flowchart TB
 
   C1 --> F[Enumerate tracked paths]
   E2 --> F
-  F --> F1["git ls-tree -r --format '%(objectmode)|%(objecttype)|%(path)' <commit>"]
+  F --> F1["git ls-tree -r --format='%(objectmode)|%(objecttype)|%(path)' <commit>"]
 
   F --> G[Filter via template .gitignore]
   G --> G1["git check-ignore -z --stdin <candidate-paths>"]

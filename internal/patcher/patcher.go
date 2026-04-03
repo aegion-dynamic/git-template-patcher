@@ -286,7 +286,9 @@ func Run(ctx context.Context, opts RunOptions) error {
 	}
 
 	// Apply patch with three-way support.
-	if _, err := runner.Run(ctx, activeAbs, "git", "apply", "--3way", "--index", result.PatchPath); err != nil {
+	// `--whitespace=fix` ensures trailing whitespace in the generated patch
+	// doesn't cause `git apply` to hard-fail under stricter whitespace settings.
+	if _, err := runner.Run(ctx, activeAbs, "git", "apply", "--3way", "--index", "--whitespace=fix", result.PatchPath); err != nil {
 		return fmt.Errorf("git apply failed: %w", err)
 	}
 

@@ -118,7 +118,7 @@ Implementation details in:
 - [`internal/patcher/paths.go`](internal/patcher/paths.go)
 
 `EnumerateTree(...)` runs:
-- `git ls-tree -r --format "%(objectmode)|%(objecttype)|%(path)" <commit>`
+- `git ls-tree -r --format="%(objectmode)|%(objecttype)|%(path)" <commit>`
 
 It returns:
 - `map[string]PathMeta` keyed by repo-relative path
