@@ -1,6 +1,17 @@
 # git-template-patcher
 
-A CLI that updates a local “active project” from the latest state of a “git template” by generating a consolidated patch (respecting the template’s `.gitignore`) and applying it on a new patch branch.
+Keep long-lived projects aligned with a template repo without forcing risky git history tricks. `git-template-patcher` computes the template delta and applies it as reviewable, local changes on a fresh patch branch.
+
+## Why this exists (where plain git falls short)
+
+Git is excellent at tracking a single repository history, but template maintenance is a different problem:
+
+- A generated project usually diverges quickly, so merging or rebasing from the template is noisy and conflict-heavy.
+- The template and active project often do not share a clean ancestor relationship that supports straightforward syncs.
+- You usually want template updates only (not every repo-specific change), filtered by the template’s own ignore rules.
+- Teams need a safe, reviewable update step instead of rewriting history or relying on brittle copy/paste sync scripts.
+
+`git-template-patcher` addresses this by generating one consolidated patch from template baseline -> template latest (respecting template `.gitignore`) and applying it on a new branch so you can inspect, test, and commit intentionally.
 
 ## Install (recommended)
 
