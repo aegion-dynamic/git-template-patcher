@@ -39,6 +39,8 @@ release:
   github:
     owner: aegion-dynamic
     name: git-template-patcher
+  # Allow CI re-runs to overwrite assets when a prior attempt already uploaded them.
+  replace_existing_artifacts: true
 
 brews:
   - name: git-template-patcher
