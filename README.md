@@ -15,6 +15,14 @@ Git is excellent at tracking a single repository history, but template maintenan
 
 ## Install (recommended)
 
+### Homebrew
+
+```bash
+brew install aegion-dynamic/tap/git-template-patcher
+```
+
+### Go
+
 Requires Go `>= 1.22`.
 
 Install latest tagged version:
@@ -102,20 +110,31 @@ flowchart TB
 
 Releases use semantic version tags in the `vMAJOR.MINOR.PATCH` format (for example `v0.1.0`).
 
-This matters because `go install github.com/aegion-dynamic/git-template-patcher@vX.Y.Z` installs exactly the tagged version.
+Pushing a matching tag runs GoReleaser, which publishes GitHub Release binaries and updates the formula in [`aegion-dynamic/homebrew-tap`](https://github.com/aegion-dynamic/homebrew-tap).
 
-## Homebrew (future)
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
 
-This project is structured to be Homebrew-friendly by building/installing directly via `go install` from a GitHub tag.
+Tagged installs via Go also pin exactly:
 
-Once you decide on a Homebrew formula/tap, it can typically:
+```bash
+go install github.com/aegion-dynamic/git-template-patcher@v0.1.0
+```
 
-1. Pin the build to a tag (e.g. `v0.1.0`)
-2. Run something equivalent to:
+## Releasing (maintainers)
 
-   ```bash
-   go install github.com/aegion-dynamic/git-template-patcher@v0.1.0
-   ```
+One-time setup before the first tag:
 
-3. Install the resulting `git-template-patcher` binary into Homebrew’s prefix.
+1. Create a GitHub PAT with write access to [`aegion-dynamic/homebrew-tap`](https://github.com/aegion-dynamic/homebrew-tap) (Contents: Read and write).
+2. Add it as repository secret `HOMEBREW_TAP_GITHUB_TOKEN` on this repo (`Settings` → `Secrets and variables` → `Actions`).
+3. Tag and push `vMAJOR.MINOR.PATCH` to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+After the workflow succeeds, confirm the release assets on GitHub and that `Formula/git-template-patcher.rb` was updated in the tap, then smoke-test:
+
+```bash
+brew install aegion-dynamic/tap/git-template-patcher
+git-template-patcher --help
+```
 
