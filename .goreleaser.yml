@@ -1,3 +1,5 @@
+version: 2
+
 project_name: git-template-patcher
 
 builds:
@@ -33,3 +35,22 @@ archives:
 checksum:
   algorithm: sha256
 
+release:
+  github:
+    owner: aegion-dynamic
+    name: git-template-patcher
+
+brews:
+  - name: git-template-patcher
+    repository:
+      owner: aegion-dynamic
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Formula
+    homepage: https://github.com/aegion-dynamic/git-template-patcher
+    description: Keep projects aligned with a GitHub template repo via reviewable patch branches
+    license: BSD-3-Clause
+    install: |
+      bin.install "git-template-patcher"
+    test: |
+      system "#{bin}/git-template-patcher", "--help"
